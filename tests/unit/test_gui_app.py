@@ -1,6 +1,7 @@
 """The window itself. Skipped where tkinter or a display is not available
 (for example on CI runners without a display)."""
 
+import gc
 import time
 import unittest
 from pathlib import Path
@@ -37,6 +38,7 @@ class AppTests(unittest.TestCase):
 
     def tearDown(self):
         self.root.destroy()
+        gc.collect()  # collect this window's tkinter objects on the main thread
 
     def wait(self, timeout=10):
         deadline = time.monotonic() + timeout
@@ -120,7 +122,7 @@ class AppTests(unittest.TestCase):
 
     def test_title_and_notice(self):
         self.assertIn("pre-alpha", self.root.title())
-        self.assertIn("never changes a device", self.model.READ_ONLY_NOTICE)
+        self.assertIn("Acquire tab CHANGES DEVICE STATE", self.model.NOTICE)
 
 
 if __name__ == "__main__":

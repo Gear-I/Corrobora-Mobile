@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from corrobora_mobile.acquisition.archive import ArchiveListing, read_archive
@@ -381,6 +382,158 @@ class TarAcquirer:
                        "numbers are not captured"))
 
 
+# -- one acquisition, for the command line and the GUI ---------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AcquireRequest:
+    """Everything an acquisition needs from the operator (``acquire`` flags, or the GUI form)."""
+
+    adb_path: str
+    serial: str | None
+    path: str
+    output: Path
+    research: bool
+    authorization_reference: str | None
+    acknowledged_modifications: tuple[str, ...]
+    confirm_unlocked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AcquireOutcome:
+    """What happened. ``code``: 0 acquired and sealed, 2 not started (nothing recorded),
+    3 refused before any device change, 4 failed after a device change was attempted."""
+
+    code: int
+    outcome: str                      # ACQUIRED, REFUSED, FAILED or NOT_STARTED
+    message: str
+    package: Path | None = None
+    chain_head: str | None = None
+    completeness_status: str | None = None
+    acquisition_class: str | None = None
+    failed_checks: tuple[str, ...] = ()
+    sidecar_removed: bool | None = None
+    research_label: bool = False
+
+
+def method_record() -> Any:
+    """The compatibility record of the method this acquirer uses (status, declared modifications)."""
+    from corrobora_mobile.compatibility import load_registry
+    return load_registry()[METHOD_ID]
+
+
+def acquire(request: AcquireRequest, *, progress: Any = None) -> AcquireOutcome:
+    """Run one acquisition; shared by ``corrobora-mobile acquire`` and the GUI.
+
+    ``progress`` (optional) receives short status messages. Errors that stop the
+    run before anything is recorded give ``NOT_STARTED``; refusals and failures
+    after the package exists are recorded in it and the package is sealed. An
+    unexpected exception leaves the package UNSEALED (the verifier reports it as
+    INTERRUPTED) and is re-raised; root is still released by ``root_access``.
+    """
+    from corrobora_mobile.compatibility import load_registry
+    from corrobora_mobile.core.errors import (
+        CorroboraError,
+        ResearchModeRequiredError,
+        UnsupportedDeviceError,
+    )
+    from corrobora_mobile.evidence import EvidencePackage
+    from corrobora_mobile.platforms.android.detection import detect, save_to_package
+    from corrobora_mobile.platforms.android.providers.adb_root import AdbRootProvider, root_access
+    from corrobora_mobile.research import ResearchAuthorization
+
+    say = progress or (lambda message: None)
+    record = method_record()
+    research = None
+    if request.research:
+        if not request.authorization_reference or not request.acknowledged_modifications:
+            return AcquireOutcome(2, "NOT_STARTED", "research mode needs an authorization "
+                                  "reference and the acknowledged device modifications")
+        try:
+            research = ResearchAuthorization(request.authorization_reference,
+                                             tuple(request.acknowledged_modifications))
+        except CorroboraError as exc:
+            return AcquireOutcome(2, "NOT_STARTED", str(exc))
+
+    adb = Adb(request.adb_path)
+    say("Detecting the device (read-only)...")
+    try:
+        detection = detect(adb, request.serial)
+    except CorroboraError as exc:
+        return AcquireOutcome(2, "NOT_STARTED", str(exc))
+    (assessment,) = [a for a in load_registry().assess(detection.identity)
+                     if a.method_id == METHOD_ID]
+
+    root = request.path.encode("utf-8")
+    clock = SystemClock()
+    acq_id = "acq-" + clock.now().strftime("%Y%m%dT%H%M%SZ")
+    pkg = EvidencePackage.create(request.output, acq_id, chunk_size=64 * 1024 * 1024, clock=clock)
+    content: dict[str, Any] = {
+        "purpose": "acquisition of one folder under /data (M1.11)",
+        "method_id": METHOD_ID, "acquirer_id": ACQUIRER_ID,
+        "method_validation_status": record.validation_status.value,
+        "requested_scope": request.path, "completeness_status": None,
+        "research": research.manifest_fields() if research else None,
+        "identity": detection.identity.to_dict(),
+        "declared_device_modifications": list(record.device_modifications),
+        "metadata_fidelity": METADATA_FIDELITY, "limitations": list(LIMITATIONS),
+    }
+    extra: dict[str, Any] = {}
+    try:
+        save_to_package(pkg, detection)
+        acquirer = TarAcquirer(adb, pkg, detection.serial, acq_id, clock=clock)
+        provider = AdbRootProvider(adb, pkg.audit)
+        try:
+            say("Reading the mount table and checking the scope (read-only)...")
+            mounts = acquirer.capture_mounts()
+            check_scope(root, mounts)
+            say("Restarting adbd as root (DEVICE CHANGE)...")
+            with root_access(provider, detection.serial, assessment, research=research,
+                             operator_confirmed_unlocked=request.confirm_unlocked) as session:
+                say("Acquiring: listing, archive stream, listing again "
+                    "(creates and removes the sidecar folder)...")
+                run = acquirer.run(root, session, mounts)
+                say("Restarting adbd as non-root (DEVICE CHANGE)...")
+            result = run.reconciliation
+            report = session.teardown_report
+            content.update(
+                outcome="ACQUIRED", completeness_status=result.status.value,
+                completeness_provisional=result.provisional,
+                completeness_checks=[c.to_dict() for c in result.checks],
+                reconciliation_summary=result.to_dict()["summary"],
+                acquisition_class=run.classification.to_dict(),
+                archive={"path": ARCHIVE, "sha256": run.archive_sha256,
+                         "members": len(run.listing.members),
+                         "selinux_labelled_members": run.listing.selinux_labelled,
+                         "parsed_to_end": run.listing.parsed_to_end},
+                sidecar_folder_removed=run.sidecar_removed,
+                observed_device_modifications=list(report.residual_changes) if report else [])
+            extra = dict(
+                code=0, outcome="ACQUIRED",
+                message=f"Completeness: {result.status.value} (provisional until the verifier "
+                        "checks the sealed audit log)",
+                completeness_status=result.status.value,
+                acquisition_class=run.classification.final.value,
+                failed_checks=tuple(f"{c.check_id} FAIL: {'; '.join(c.details)[:300]}"
+                                    for c in result.checks if c.state.value == "FAIL"),
+                sidecar_removed=run.sidecar_removed)
+        except (UnsupportedDeviceError, ResearchModeRequiredError, PreconditionError) as exc:
+            content.update(outcome="REFUSED", reason=str(exc))
+            extra = dict(code=3, outcome="REFUSED",
+                         message=f"REFUSED (nothing changed on the device): {exc}")
+        except CorroboraError as exc:
+            content.update(outcome="FAILED", reason=str(exc))
+            extra = dict(code=4, outcome="FAILED",
+                         message=f"FAILED after a device change was attempted: {exc}")
+        say("Sealing the evidence package...")
+        fin = pkg.finalize(content)
+    except BaseException:
+        pkg.close()  # kept UNSEALED; the verifier classifies it as INTERRUPTED
+        raise
+    return AcquireOutcome(package=fin.root, chain_head=fin.chain_head,
+                          research_label=research is not None, **extra)
+
+
 # -- command line ---------------------------------------------------------------------------
 
 
@@ -394,18 +547,6 @@ def main(argv: list[str] | None = None) -> int:
     """
     import argparse
     import sys
-    from pathlib import Path
-
-    from corrobora_mobile.compatibility import load_registry
-    from corrobora_mobile.core.errors import (
-        CorroboraError,
-        ResearchModeRequiredError,
-        UnsupportedDeviceError,
-    )
-    from corrobora_mobile.evidence import EvidencePackage
-    from corrobora_mobile.platforms.android.detection import detect, save_to_package
-    from corrobora_mobile.platforms.android.providers.adb_root import AdbRootProvider, root_access
-    from corrobora_mobile.research import ResearchAuthorization
 
     parser = argparse.ArgumentParser(
         prog="corrobora-mobile acquire",
@@ -424,94 +565,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--confirm-unlocked", action="store_true",
                         help="confirm the device is booted and unlocked")
     args = parser.parse_args(argv)
-    root = args.path.encode("utf-8")
 
-    registry = load_registry()
-    record = registry[METHOD_ID]
+    record = method_record()
     print(f"Method {METHOD_ID} ({record.validation_status.value}) declares these device modifications:")
     for m in record.device_modifications:
         print(f"  - {m}")
-    research = None
-    if args.research:
-        if not args.authorization_reference or not args.acknowledge_modifications:
-            print("error: --research needs --authorization-reference and --acknowledge-modifications",
-                  file=sys.stderr)
-            return 2
-        try:
-            research = ResearchAuthorization(args.authorization_reference, record.device_modifications)
-        except CorroboraError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-
-    adb = Adb(args.adb)
-    try:
-        detection = detect(adb, args.serial)
-    except CorroboraError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    request = AcquireRequest(
+        adb_path=args.adb, serial=args.serial, path=args.path, output=args.output,
+        research=args.research, authorization_reference=args.authorization_reference,
+        acknowledged_modifications=(tuple(record.device_modifications)
+                                    if args.acknowledge_modifications else ()),
+        confirm_unlocked=args.confirm_unlocked)
+    outcome = acquire(request)
+    if outcome.code == 2:
+        print(f"error: {outcome.message}", file=sys.stderr)
         return 2
-    (assessment,) = [a for a in registry.assess(detection.identity) if a.method_id == METHOD_ID]
-
-    clock = SystemClock()
-    acq_id = "acq-" + clock.now().strftime("%Y%m%dT%H%M%SZ")
-    pkg = EvidencePackage.create(args.output, acq_id, chunk_size=64 * 1024 * 1024, clock=clock)
-    content: dict[str, Any] = {
-        "purpose": "acquisition of one folder under /data (M1.11)",
-        "method_id": METHOD_ID, "acquirer_id": ACQUIRER_ID,
-        "method_validation_status": record.validation_status.value,
-        "requested_scope": args.path, "completeness_status": None,
-        "research": research.manifest_fields() if research else None,
-        "identity": detection.identity.to_dict(),
-        "declared_device_modifications": list(record.device_modifications),
-        "metadata_fidelity": METADATA_FIDELITY, "limitations": list(LIMITATIONS),
-    }
-    try:
-        save_to_package(pkg, detection)
-        acquirer = TarAcquirer(adb, pkg, detection.serial, acq_id, clock=clock)
-        provider = AdbRootProvider(adb, pkg.audit)
-        code = 0
-        try:
-            mounts = acquirer.capture_mounts()
-            check_scope(root, mounts)
-            with root_access(provider, detection.serial, assessment, research=research,
-                             operator_confirmed_unlocked=args.confirm_unlocked) as session:
-                run = acquirer.run(root, session, mounts)
-            result = run.reconciliation
-            report = session.teardown_report
-            content.update(
-                outcome="ACQUIRED", completeness_status=result.status.value,
-                completeness_provisional=result.provisional,
-                completeness_checks=[c.to_dict() for c in result.checks],
-                reconciliation_summary=result.to_dict()["summary"],
-                acquisition_class=run.classification.to_dict(),
-                archive={"path": ARCHIVE, "sha256": run.archive_sha256,
-                         "members": len(run.listing.members),
-                         "selinux_labelled_members": run.listing.selinux_labelled,
-                         "parsed_to_end": run.listing.parsed_to_end},
-                sidecar_folder_removed=run.sidecar_removed,
-                observed_device_modifications=list(report.residual_changes) if report else [])
-            print(f"\nCompleteness: {result.status.value} (provisional until the verifier checks "
-                  f"the sealed audit log)\nClass: {run.classification.final.value}")
-            for c in result.checks:
-                if c.state.value == "FAIL":
-                    print(f"  {c.check_id} FAIL: {'; '.join(c.details)[:300]}")
-            if not run.sidecar_removed:
-                print(f"WARNING: {commands.sidecar_dir(acq_id)} may still exist on the device")
-        except (UnsupportedDeviceError, ResearchModeRequiredError, PreconditionError) as exc:
-            content.update(outcome="REFUSED", reason=str(exc))
-            print(f"\nREFUSED (nothing changed on the device): {exc}")
-            code = 3
-        except CorroboraError as exc:
-            content.update(outcome="FAILED", reason=str(exc))
-            print(f"\nFAILED after a device change was attempted: {exc}")
-            code = 4
-        fin = pkg.finalize(content)
-    except BaseException:
-        pkg.close()  # kept UNSEALED; the verifier classifies it as INTERRUPTED
-        raise
-    print(f"\nSaved: {fin.root}\nChain head (record this): {fin.chain_head}")
-    if research:
+    print(f"\n{outcome.message}")
+    if outcome.acquisition_class:
+        print(f"Class: {outcome.acquisition_class}")
+    for line in outcome.failed_checks:
+        print(f"  {line}")
+    if outcome.sidecar_removed is False:
+        print(f"WARNING: the sidecar folder under {commands.SIDECAR_PARENT} may still exist "
+              "on the device")
+    print(f"\nSaved: {outcome.package}\nChain head (record this): {outcome.chain_head}")
+    if outcome.research_label:
         print("Labeled RESEARCH. This does not validate the method.")
-    return code
+    return outcome.code
 
 
 if __name__ == "__main__":

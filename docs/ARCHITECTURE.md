@@ -1056,6 +1056,7 @@ never change a compatibility status on their own.
 | 2026-11-09 | Reconciliation rule 5: C2 may pass on a non-zero exit status only with an explanation, given only when every tar stderr line is an expected socket line (count equal to the enumerated sockets) or the "had errors" summary. Rule 6: archive problems fail C4 | toybox `tar` exits 1 when it skips a socket (observed). Recorded in `reconcile.py`. |
 | 2026-11-09 | Device shell commands come only from `platforms/android/commands.py`; `Adb` rejects anything else | Keeps operator text and device-supplied names out of the device shell. |
 | 2026-11-10 | GUI toolkit: tkinter (standard library); first version read-only (devices, detection and gate, verification) | Chosen by the project owner over PySide6, which would add a large LGPLv3 dependency. The GUI calls the same functions as the command line; a test forbids it from importing the provider or acquirer. |
+| 2026-11-30 | GUI Acquire tab (M1.13): a form over `acquirer.acquire`, the same function as `corrobora-mobile acquire`, asking for the same inputs plus a final yes/no confirmation (default No); the window refuses to close while a task runs | Only `gui/acquire.py` may import the acquirer, and only its shared entry points; the other tabs stay read-only (enforced by tests). |
 
 ### 8.4 Register of Unverified Assumptions and Dependencies
 

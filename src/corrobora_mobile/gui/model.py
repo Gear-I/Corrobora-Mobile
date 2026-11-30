@@ -9,10 +9,12 @@ cannot reach a different decision:
 * ``verify``   -> the standalone verifier ``tools/verify_package.py``, run as
                   a separate Python process (as ``corrobora-mobile verify``)
 
-All three are read-only. Nothing in the GUI package can change a device:
-it never imports the adb-root provider or the acquirer, and ``Adb`` is
-used only through the two read-only detection functions above (enforced by
-tests/unit/test_gui_model.py).
+All three are read-only. This module and ``gui.app`` cannot change a
+device: they never import the adb-root provider, the acquirer or the
+command builders, and ``Adb`` is used only through the two read-only
+detection functions above. The one exception in the GUI is the Acquire
+tab, ``gui.acquire``, which calls ``acquirer.acquire`` (the same function
+as ``corrobora-mobile acquire``). Enforced by tests/unit/test_gui_model.py.
 """
 
 from __future__ import annotations
@@ -34,8 +36,8 @@ from corrobora_mobile.platforms.android.detection import (
     summarize_methods,
 )
 
-READ_ONLY_NOTICE = ("Read-only: this window lists, detects and verifies. It never changes a device. "
-                    "Pre-alpha research software; no acquisition method is validated.")
+NOTICE = ("The Devices, Detect and Verify tabs are read-only. The Acquire tab CHANGES DEVICE "
+          "STATE. Pre-alpha research software; no acquisition method is validated.")
 VERIFIER_BITS = ((1, "integrity"), (2, "completeness"), (4, "validation"))
 
 AdbFactory = Callable[[str], Adb]
