@@ -1,10 +1,17 @@
-"""The Corrobora Mobile window (M1.12): read-only first version, tkinter.
+"""The Corrobora Mobile window (M1.12, Acquire tab M1.13), tkinter.
 
-Three tabs, each a thin front end over ``gui.model``:
+Three read-only tabs, each a thin front end over ``gui.model``:
 
 * Devices -- ``adb devices`` with build type and model.
 * Detect  -- identity, compatibility assessment and gate decision.
 * Verify  -- the standalone verifier on an evidence package.
+
+and one tab that CHANGES DEVICE STATE, ``gui.acquire``:
+
+* Acquire -- ``acquirer.acquire``, as ``corrobora-mobile acquire``.
+
+While any task runs, the window refuses to close, so an acquisition always
+gets to return adbd to non-root.
 
 Device and verifier calls run on one background thread so the window
 stays responsive; results are handed back to the Tk thread with
@@ -16,17 +23,19 @@ Start it with ``corrobora-mobile gui`` (or ``python -m corrobora_mobile.gui``).
 
 from __future__ import annotations
 
+import gc
 import queue
 import threading
 import tkinter as tk
 from importlib import resources
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from corrobora_mobile import __version__
 from corrobora_mobile.core.errors import CorroboraError
 from corrobora_mobile.gui import model
+from corrobora_mobile.gui.acquire import AcquireTab
 from corrobora_mobile.platforms.android.adb import Adb
 
 POLL_MS = 100
@@ -51,11 +60,14 @@ def load_image(name: str) -> tk.PhotoImage | None:
 class App:
     def __init__(self, window: tk.Tk, *, adb_path: str = "adb",
                  adb_factory: model.AdbFactory = Adb,
-                 verify_fn: Callable[..., model.VerifyView] = model.verify) -> None:
+                 verify_fn: Callable[..., model.VerifyView] = model.verify,
+                 acquire_options: dict[str, Any] | None = None) -> None:
         self.window = window
         self._adb_factory = adb_factory
         self._verify_fn = verify_fn
-        self._results: queue.Queue[tuple[Callable[[Any], None], Any]] = queue.Queue()
+        self._warn: Callable[..., Any] = messagebox.showwarning
+        # (handler, value, final): final items end the running task.
+        self._results: queue.Queue[tuple[Callable[[Any], None], Any, bool]] = queue.Queue()
         self._busy = False
         self._buttons: list[ttk.Button] = []
 
@@ -75,7 +87,7 @@ class App:
             ttk.Label(header, image=self.logo).pack(side="left", padx=(0, 12))
         top = ttk.Frame(header)
         top.pack(side="left", fill="x", expand=True)
-        ttk.Label(top, text=model.READ_ONLY_NOTICE, wraplength=740, foreground="#8a4b00").pack(
+        ttk.Label(top, text=model.NOTICE, wraplength=740, foreground="#8a4b00").pack(
             anchor="w")
         row = ttk.Frame(top)
         row.pack(fill="x", pady=(6, 0))
@@ -89,12 +101,14 @@ class App:
         self._build_devices()
         self._build_detect()
         self._build_verify()
+        self.acquire_tab = AcquireTab(self, self.tabs, **(acquire_options or {}))
 
         self.status = tk.StringVar(value="Ready.")
         ttk.Label(window, textvariable=self.status, relief="sunken", anchor="w",
                   padding=(8, 2)).pack(fill="x", side="bottom")
         self._after_id: str | None = window.after(POLL_MS, self._poll)
         window.bind("<Destroy>", self._on_destroy, add="+")
+        window.protocol("WM_DELETE_WINDOW", self.close)
 
     # -- layout ------------------------------------------------------------------------
 
@@ -215,6 +229,7 @@ class App:
             self.device_table.insert("", "end", values=(r.serial, r.state, r.build_type, r.model))
         ready = [r.serial for r in rows if r.state == "device"]
         self.serial_box.configure(values=ready)
+        self.acquire_tab.serial_box.configure(values=ready)
         if len(ready) == 1 and not self.serial.get():
             self.serial.set(ready[0])
         self.status.set(f"{len(rows)} device(s)." if rows else
@@ -255,35 +270,41 @@ class App:
 
     # -- background work ---------------------------------------------------------------
 
-    def _run(self, message: str, work: Callable[[], Any], done: Callable[[Any], None]) -> None:
+    def _run(self, message: str, work: Callable[[], Any], done: Callable[[Any], None], *,
+             failed: Callable[[BaseException], None] | None = None) -> None:
         if self._busy:
             return
+        on_error = failed or self._show_error
         self._busy = True
         for b in self._buttons:
             b.state(["disabled"])
         self.status.set(message)
+        # Collect pending garbage here, on the Tk thread: a tkinter object collected on the
+        # worker thread would call into Tk from the wrong thread and can block it.
+        gc.collect()
 
         def worker() -> None:
             try:
                 result: tuple[Callable[[Any], None], Any] = (done, work())
             except (CorroboraError, OSError, ValueError) as exc:
-                result = (self._show_error, exc)
+                result = (on_error, exc)
             except Exception as exc:  # report anything else instead of failing silently
-                result = (self._show_error, RuntimeError(f"unexpected {type(exc).__name__}: {exc}"))
-            self._results.put(result)
+                result = (on_error, RuntimeError(f"unexpected {type(exc).__name__}: {exc}"))
+            self._results.put((*result, True))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _poll(self) -> None:
         try:
             while True:
-                handler, value = self._results.get_nowait()
+                handler, value, final = self._results.get_nowait()
                 try:
                     handler(value)
                 finally:
-                    self._busy = False
-                    for b in self._buttons:
-                        b.state(["!disabled"])
+                    if final:
+                        self._busy = False
+                        for b in self._buttons:
+                            b.state(["!disabled"])
         except queue.Empty:
             pass
         self._after_id = self.window.after(POLL_MS, self._poll)
@@ -292,6 +313,21 @@ class App:
         if event.widget is self.window and self._after_id is not None:
             self.window.after_cancel(self._after_id)
             self._after_id = None
+
+    def report(self, message: str, sink: Callable[[str], None] | None = None) -> None:
+        """Thread-safe progress: show ``message`` in the status bar (and ``sink``) on the Tk thread."""
+        def show(text: str) -> None:
+            self.status.set(text)
+            if sink is not None:
+                sink(text)
+        self._results.put((show, message, False))
+
+    def close(self) -> None:
+        if self._busy:
+            self._warn("Please wait", "A task is still running. Wait for it to finish so that the "
+                                      "device is returned to its normal state, then close the window.")
+            return
+        self.window.destroy()
 
     @property
     def busy(self) -> bool:

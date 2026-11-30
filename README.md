@@ -268,13 +268,16 @@ corrobora-mobile --help
 corrobora-mobile devices                    # read-only
 corrobora-mobile detect --serial <serial>   # read-only
 corrobora-mobile verify <package-folder>
-corrobora-mobile gui                        # read-only window
+corrobora-mobile gui                        # window (Acquire tab changes the device)
 ```
 
-`corrobora-mobile gui` opens a window for the same read-only steps: device
-list, detection with the compatibility gate decision, and package
-verification. It needs Python's tkinter (check with `python -m tkinter`).
-It cannot change a device.
+`corrobora-mobile gui` opens a window with the same steps. The Devices,
+Detect and Verify tabs are read-only. The **Acquire** tab **changes device
+state** exactly like `corrobora-mobile acquire`: it calls the same code and
+asks for the same inputs (research mode, an authorization reference, a tick
+for each declared device modification, and confirmation that the device is
+unlocked), then a final yes/no confirmation. While a task runs, the window
+will not close. It needs Python's tkinter (check with `python -m tkinter`).
 
 `corrobora-mobile provider-check` and `corrobora-mobile acquire`
 **change device state**: they restart `adbd` as root, then as non-root, and
@@ -317,7 +320,7 @@ Corrobora-Mobile/
 │       ├── evidence/          # write-once evidence package, hashing
 │       ├── acquisition/       # reconciliation, completeness checks, archive reader
 │       ├── compatibility/     # registry, assessment, gate
-│       ├── gui/               # read-only window (tkinter)
+│       ├── gui/               # window (tkinter); Acquire tab in gui/acquire.py
 │       └── platforms/android/ # adb wrapper, detection, adb-root provider, acquirer
 │
 ├── tools/

@@ -111,29 +111,57 @@ class AssetTests(unittest.TestCase):
 
 
 class ReadOnlyGuardTests(unittest.TestCase):
-    """Nothing in the GUI package may reach code that changes a device."""
+    """Only gui/acquire.py may reach code that changes a device, and only through
+    acquirer.acquire (the same function as `corrobora-mobile acquire`)."""
 
-    FORBIDDEN_MODULES = ("providers", "acquirer", "commands")
+    ACQUIRER = "corrobora_mobile.platforms.android.acquirer"
+    FORBIDDEN_MODULE_PARTS = ("providers", "commands")
     FORBIDDEN_NAMES = {"root", "unroot", "shell_command", "exec_out", "exec_out_stream",
-                       "root_access", "AdbRootProvider", "TarAcquirer"}
+                       "root_access", "AdbRootProvider", "TarAcquirer", "establish", "teardown"}
 
-    def test_sources(self):
+    def imports(self, path):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names, attrs = [], []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                names += [module] + [f"{module}.{a.name}" for a in node.names]
+            elif isinstance(node, ast.Attribute):
+                attrs.append(node.attr)
+        return names, attrs
+
+    def test_no_gui_file_touches_the_provider_or_shell_commands(self):
         files = sorted(GUI_DIR.glob("*.py"))
-        self.assertGreaterEqual(len(files), 3)
+        self.assertGreaterEqual(len(files), 4)
         for path in files:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    names = [a.name for a in node.names]
-                    if isinstance(node, ast.ImportFrom):
-                        names.append(node.module or "")
-                    for name in names:
-                        with self.subTest(file=path.name, name=name):
-                            self.assertFalse(any(part in self.FORBIDDEN_MODULES
-                                                 for part in name.split(".")))
-                if isinstance(node, ast.Attribute):
-                    with self.subTest(file=path.name, attr=node.attr):
-                        self.assertNotIn(node.attr, self.FORBIDDEN_NAMES)
+            names, attrs = self.imports(path)
+            for name in names:
+                with self.subTest(file=path.name, name=name):
+                    self.assertFalse(any(part in self.FORBIDDEN_MODULE_PARTS
+                                         for part in name.split(".")))
+            for attr in attrs:
+                with self.subTest(file=path.name, attr=attr):
+                    self.assertNotIn(attr, self.FORBIDDEN_NAMES)
+
+    def test_only_the_acquire_tab_imports_the_acquirer(self):
+        for path in sorted(GUI_DIR.glob("*.py")):
+            names, attrs = self.imports(path)
+            uses = [n for n in names if "acquirer" in n.split(".")]
+            with self.subTest(file=path.name):
+                if path.name == "acquire.py":
+                    self.assertEqual(sorted(set(uses)), [self.ACQUIRER])
+                else:
+                    self.assertEqual(uses, [])
+
+    def test_acquire_tab_uses_only_the_shared_entry_points(self):
+        tree = ast.parse((GUI_DIR / "acquire.py").read_text(encoding="utf-8"))
+        used = {node.attr for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == "acquirer"}
+        self.assertEqual(used, {"acquire", "AcquireRequest", "AcquireOutcome", "method_record",
+                                "METHOD_ID"})
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ A thin front end over existing code; it adds no device capability.
     corrobora-mobile provider-check --serial S --output DIR [--research ...]
     corrobora-mobile acquire --path /data/FOLDER --output DIR [--research ...]
     corrobora-mobile verify PACKAGE [--chain-head HEX] [--json FILE]
-    corrobora-mobile gui                           read-only window (devices, detect, verify)
+    corrobora-mobile gui                           window (devices, detect, verify; acquire changes the device)
 
 ``devices`` and ``detect`` are read-only. ``provider-check`` and ``acquire``
 CHANGE DEVICE STATE (adbd is restarted as root, then non-root; ``acquire``
@@ -42,7 +42,7 @@ Commands:
   provider-check   establish and release adb root on a userdebug device (CHANGES DEVICE STATE)
   acquire          acquire one folder under /data from a userdebug emulator (CHANGES DEVICE STATE)
   verify           verify an evidence package with the standalone verifier
-  gui              open the read-only window (devices, detect, verify)
+  gui              open the window: devices, detect, verify (read-only) and acquire (CHANGES DEVICE STATE)
 
 Options:
   --config FILE    corrobora.toml with adb_path / output_dir
@@ -104,8 +104,9 @@ def _devices(adb_path: str, argv: list[str]) -> int:
 
 def _gui(adb_path: str, argv: list[str]) -> int:
     if argv and argv[0] in ("-h", "--help"):
-        print("usage: corrobora-mobile [--adb PATH] gui\n\nOpen the read-only window: device "
-              "list, detection and gate decision, package verification. It never changes a device.")
+        print("usage: corrobora-mobile [--adb PATH] gui\n\nOpen the window. The Devices, Detect "
+              "and Verify tabs are read-only. The Acquire tab CHANGES DEVICE STATE, like "
+              "`corrobora-mobile acquire`, and asks for the same confirmations.")
         return 0
     if argv:
         print(f"corrobora-mobile gui: unexpected arguments: {' '.join(argv)}", file=sys.stderr)

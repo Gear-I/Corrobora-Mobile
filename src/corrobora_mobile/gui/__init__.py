@@ -1,1 +1,1 @@
-"""Graphical front end (read-only first version, tkinter). See ``gui.app``."""
+"""Graphical front end (tkinter). See ``gui.app``; the Acquire tab is ``gui.acquire``."""
