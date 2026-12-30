@@ -34,7 +34,8 @@ Part A cover the evidence-handling components only.
    (ARCHITECTURE.md, Section 5.8). A record from a different device,
    OS version, or build does not carry over.
 6. **No evidence in the repository.** Records hold hashes, sizes, and
-   names of synthetic inputs only. Never commit acquired data, device
+   names of public test files only (records before 2026-12-29: synthetic
+   inputs). Never commit acquired data, device
    identifiers of personal devices, pairing records, or backups.
 
 ---
@@ -49,7 +50,7 @@ Part A cover the evidence-handling components only.
 python tools/validate_evidence_component.py --input <file> --workdir <empty folder outside the repo>
 ```
 
-- Use a synthetic input file (for example random bytes) of at least
+- Use a file of a public test image, named by link and SHA-256, of at least
   3 MiB so the interruption check (V3) runs. Several hundred MiB
   exercises multiple 64 MiB chunks.
 - The input is only opened for reading. V0 confirms it is unchanged.
