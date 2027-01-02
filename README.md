@@ -405,6 +405,13 @@ Such risks must be documented before testing.
 
 ---
 
+## Security
+
+Please report vulnerabilities privately, and never with data from a
+real device: see [SECURITY.md](SECURITY.md).
+
+---
+
 ## Disclaimer
 
 **Corrobora Mobile is experimental research software.**
